@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavBus 影视追踪助手
 // @namespace    http://tampermonkey.net/
-// @version      2.8.5
+// @version      2.9.0
 // @description  自动检索JavBus页面影视列表显示浏览状态，并集成原 JAV老司机 的瀑布流、排版优化及多站评分。
 // @author       Antengye
 // @include        *://*javbus.com/*
@@ -1129,6 +1129,7 @@
     const MMTV_DOMAIN = '7mmtv.sx';
     const NAS_QBITTORRENT_URL_KEY = 'nas_qbittorrent_url';
     const NAS_TORRENT_FILTER_TAG = 'filter-small';
+    const NAS_AI_SUBTITLE_TAG = 'ai-sub';
     const PREVIEW_SOURCE_KEY = 'preview_image_source';
     const JAVINFO_API_KEY_KEY = 'javinfo_api_key';
     const JAVINFO_PREVIEW_CACHE_PREFIX = 'javinfo_preview_cache_';
@@ -1298,7 +1299,14 @@
         });
     }
 
-    async function requestQbittorrentAdd(baseUrl, magnet) {
+    function extractMagnetBtihHex(magnet) {
+        if (typeof magnet !== 'string') return '';
+        const match = /xt=urn:btih:([0-9a-fA-F]{40})(?:[&#]|$)/i.exec(magnet);
+        return match ? match[1].toLowerCase() : '';
+    }
+
+    async function requestQbittorrentAdd(baseUrl, magnet, { aiSubtitle = false } = {}) {
+        const useAiSubtitle = aiSubtitle === true;
         const version = await requestQbittorrent(baseUrl, 'app/version');
         const match = /^v?(\d+)\.(\d+)(?:\.\d+)*(?:[a-z][\w.-]*)?$/i.exec(version);
         if (!match) {
@@ -1311,20 +1319,47 @@
         }
 
         // 标签必须与 qbit-upload 的 torrent_filter.tag 配置一致。
+        const tags = useAiSubtitle
+            ? `${NAS_TORRENT_FILTER_TAG},${NAS_AI_SUBTITLE_TAG}`
+            : NAS_TORRENT_FILTER_TAG;
         const data = {
             urls: magnet,
-            tags: NAS_TORRENT_FILTER_TAG,
+            tags,
             stopCondition: 'MetadataReceived',
             [major === 4 ? 'paused' : 'stopped']: 'false'
         };
         const body = await requestQbittorrent(baseUrl, 'torrents/add', data);
         if (/^Ok\.?$/i.test(body)) return;
 
+        // 同一磁力已存在于 qBittorrent 时，仅在生字幕模式下原地补打 ai-sub 标签。
+        if (useAiSubtitle && /^Fails\.?$/i.test(body)) {
+            const hash = extractMagnetBtihHex(magnet);
+            if (hash) {
+                const infoBody = await requestQbittorrent(baseUrl, `torrents/info?hashes=${hash}`);
+                let infoList = null;
+                try {
+                    infoList = JSON.parse(infoBody);
+                } catch (error) {
+                    infoList = null;
+                }
+                if (
+                    Array.isArray(infoList) &&
+                    infoList.some((item) => item && typeof item.hash === 'string' && item.hash.toLowerCase() === hash)
+                ) {
+                    await requestQbittorrent(baseUrl, 'torrents/addTags', {
+                        hashes: hash,
+                        tags: NAS_AI_SUBTITLE_TAG
+                    });
+                    return;
+                }
+            }
+        }
+
         const detail = body.replace(/\s+/g, ' ').slice(0, 120);
         throw new Error(detail ? `qBittorrent 添加失败：${detail}` : 'qBittorrent 未确认添加成功');
     }
 
-    async function addMagnetToNas(magnet) {
+    async function addMagnetToNas(magnet, { aiSubtitle = false } = {}) {
         let configured = getNasQbittorrentUrl();
         let normalized = normalizeNasQbittorrentUrl(configured);
         if (!configured || normalized.error) {
@@ -1334,13 +1369,14 @@
             normalized = normalizeNasQbittorrentUrl(configured);
         }
 
-        await requestQbittorrentAdd(normalized.url, magnet);
+        await requestQbittorrentAdd(normalized.url, magnet, { aiSubtitle });
         return true;
     }
 
     if (globalThis.__JAVBUS_TRACKER_TEST_MODE__) {
         globalThis.__JAVBUS_TRACKER_NAS_TEST_EXPORTS__ = {
             normalizeNasQbittorrentUrl,
+            extractMagnetBtihHex,
             requestQbittorrentAdd,
             addMagnetToNas
         };
@@ -2076,6 +2112,10 @@
                         white-space: nowrap;
                     }
                     .jt-magnet-actions .nong-nas {font-weight: 600;}
+                    .jt-magnet-actions .nong-nas-sub {
+                        color: #764ba2;
+                        font-weight: 600;
+                    }
                 `);
 
                 $('#navbar ul.nav.navbar-nav li:eq(0)').after(`<li><a href="https://onejav.com/popular/?amateur=1" target="_blank" style="color: red;">FC2</a></li>`);
@@ -2174,42 +2214,71 @@
                                 setTimeout(() => $(this).text("复制"), 1000);
                             });
 
-                            const nasLink = document.createElement('a');
-                            nasLink.className = 'nong-nas';
-                            nasLink.href = '#';
-                            nasLink.textContent = '一键NAS';
-                            nasLink.title = '提交到 NAS，获取元数据后由后台按配置大小过滤';
-                            nasLink.addEventListener('click', async function (e) {
-                                e.preventDefault();
-                                if (this.dataset.nasPending === '1') return;
+                            const nasButtons = [];
+                            const createNasActionLink = ({ className, label, title, aiSubtitle }) => {
+                                const link = document.createElement('a');
+                                link.className = className;
+                                link.href = '#';
+                                link.textContent = label;
+                                link.title = title;
+                                let resetTimer = null;
+                                link.addEventListener('click', async function (e) {
+                                    e.preventDefault();
+                                    if (actions.dataset.nasPending === '1') return;
 
-                                this.dataset.nasPending = '1';
-                                this.setAttribute('aria-disabled', 'true');
-                                this.style.pointerEvents = 'none';
-                                $(this).text('添加中…');
-                                try {
-                                    const added = await addMagnetToNas(magnetUrl);
-                                    if (!added) {
-                                        $(this).text('一键NAS');
-                                        return;
+                                    if (resetTimer) {
+                                        clearTimeout(resetTimer);
+                                        resetTimer = null;
                                     }
-                                    $(this).text('已提交');
-                                } catch (error) {
-                                    console.error('[JAV老司机] 一键 NAS 添加失败:', error);
-                                    $(this).text('添加失败');
-                                    window.alert(`添加到 NAS 失败：${error.message || error}`);
-                                } finally {
-                                    delete this.dataset.nasPending;
-                                    this.removeAttribute('aria-disabled');
-                                    this.style.pointerEvents = '';
-                                    setTimeout(() => {
-                                        if (this.dataset.nasPending !== '1') $(this).text('一键NAS');
-                                    }, 1500);
-                                }
+                                    actions.dataset.nasPending = '1';
+                                    nasButtons.forEach((btn) => {
+                                        btn.setAttribute('aria-disabled', 'true');
+                                        btn.style.pointerEvents = 'none';
+                                    });
+                                    $(this).text('添加中…');
+                                    try {
+                                        const added = await addMagnetToNas(magnetUrl, { aiSubtitle });
+                                        if (!added) {
+                                            $(this).text(label);
+                                            return;
+                                        }
+                                        $(this).text('已提交');
+                                    } catch (error) {
+                                        console.error('[JAV老司机] 一键 NAS 添加失败:', error);
+                                        $(this).text('添加失败');
+                                        window.alert(`添加到 NAS 失败：${error.message || error}`);
+                                    } finally {
+                                        delete actions.dataset.nasPending;
+                                        nasButtons.forEach((btn) => {
+                                            btn.removeAttribute('aria-disabled');
+                                            btn.style.pointerEvents = '';
+                                        });
+                                        resetTimer = setTimeout(() => {
+                                            resetTimer = null;
+                                            if (actions.dataset.nasPending !== '1') $(this).text(label);
+                                        }, 1500);
+                                    }
+                                });
+                                nasButtons.push(link);
+                                return link;
+                            };
+
+                            const nasLink = createNasActionLink({
+                                className: 'nong-nas',
+                                label: '一键NAS',
+                                title: '提交到 NAS，获取元数据后由后台按配置大小过滤',
+                                aiSubtitle: false
+                            });
+                            const nasSubLink = createNasActionLink({
+                                className: 'nong-nas nong-nas-sub',
+                                label: '一键NAS（生字幕）',
+                                title: '提交到 NAS，下载完成后自动提取音频并加入 AI 字幕队列',
+                                aiSubtitle: true
                             });
 
                             actions.appendChild(copyLink);
                             actions.appendChild(nasLink);
+                            actions.appendChild(nasSubLink);
                             cell.appendChild(actions);
                             trEle.appendChild(cell);
                         }
