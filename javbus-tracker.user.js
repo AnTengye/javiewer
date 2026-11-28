@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavBus 影视追踪助手
 // @namespace    http://tampermonkey.net/
-// @version      2.9.0
+// @version      2.9.1
 // @description  自动检索JavBus页面影视列表显示浏览状态，并集成原 JAV老司机 的瀑布流、排版优化及多站评分。
 // @author       Antengye
 // @include        *://*javbus.com/*
@@ -20,7 +20,7 @@
 // @grant        GM_registerMenuCommand
 // @connect      f.bigorange.work
 // @connect      *
-// @run-at       document-idle
+// @run-at       document-body
 // ==/UserScript==
 
 
@@ -181,10 +181,88 @@
         return rows;
     }
 
+    function getSamplePreviewLoadingAttributes(index, highPriorityCount = 5) {
+        const position = Number.isFinite(index) && index >= 0 ? index : 0;
+        const limit = Number.isFinite(highPriorityCount) && highPriorityCount >= 0 ? highPriorityCount : 5;
+        return {
+            loading: 'eager',
+            decoding: 'async',
+            fetchPriority: position < limit ? 'high' : 'low'
+        };
+    }
+
+    function extractPreviewOrigin(url, baseUrl = 'https://www.javbus.com/') {
+        if (typeof url !== 'string' || !url.trim()) return '';
+        try {
+            const parsed = new URL(url, baseUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+            return parsed.origin;
+        } catch (error) {
+            return '';
+        }
+    }
+
+    function isJavBusAdImageUrl(url) {
+        if (typeof url !== 'string' || !url) return false;
+        return /\/forum\/data\/attachment\/forum\/ads\/|\/ads\/[^/?#]+\.(?:jpe?g|png|gif|webp)(?:[?#]|$)/i.test(url);
+    }
+
+    function createPreviewLoadQueue(maxConcurrent = 5) {
+        const limit = Math.max(1, Number.isFinite(maxConcurrent) ? Math.floor(maxConcurrent) : 5);
+        const queued = [];
+        const trackedKeys = new Set();
+        let activeCount = 0;
+
+        const pump = () => {
+            while (activeCount < limit && queued.length > 0) {
+                const entry = queued.shift();
+                activeCount++;
+                let settled = false;
+                const finish = () => {
+                    if (settled) return;
+                    settled = true;
+                    activeCount--;
+                    pump();
+                };
+                try {
+                    const result = entry.task(finish);
+                    if (result && typeof result.then === 'function') {
+                        result.then(finish, finish);
+                    }
+                } catch (error) {
+                    finish();
+                }
+            }
+        };
+
+        return {
+            enqueue(key, task) {
+                if (typeof task !== 'function') return false;
+                if (key !== undefined && key !== null) {
+                    if (trackedKeys.has(key)) return false;
+                    trackedKeys.add(key);
+                }
+                queued.push({ key, task });
+                pump();
+                return true;
+            },
+            has(key) {
+                return trackedKeys.has(key);
+            },
+            stats() {
+                return { active: activeCount, pending: queued.length, tracked: trackedKeys.size };
+            }
+        };
+    }
+
     globalThis.__JAVBUS_TRACKER_GET_LARGE_PREVIEW_IMAGE_URL__ = getLargePreviewImageUrl;
     globalThis.__JAVBUS_TRACKER_IS_PREVIEW_IMAGE_URL__ = isPreviewImageUrl;
     globalThis.__JAVBUS_TRACKER_RESOLVE_LARGE_PREVIEW_IMAGE_URL__ = resolveLargePreviewImageUrl;
     globalThis.__JAVBUS_TRACKER_PLAN_PREVIEW_ROWS__ = planPreviewRows;
+    globalThis.__JAVBUS_TRACKER_GET_SAMPLE_PREVIEW_LOADING_ATTRIBUTES__ = getSamplePreviewLoadingAttributes;
+    globalThis.__JAVBUS_TRACKER_EXTRACT_PREVIEW_ORIGIN__ = extractPreviewOrigin;
+    globalThis.__JAVBUS_TRACKER_IS_JAVBUS_AD_IMAGE_URL__ = isJavBusAdImageUrl;
+    globalThis.__JAVBUS_TRACKER_CREATE_PREVIEW_LOAD_QUEUE__ = createPreviewLoadQueue;
 
     function createTrackOutbox({
         storage,
@@ -1106,7 +1184,11 @@
             getLargePreviewImageUrl,
             isPreviewImageUrl,
             resolveLargePreviewImageUrl,
-            planPreviewRows
+            planPreviewRows,
+            getSamplePreviewLoadingAttributes,
+            extractPreviewOrigin,
+            isJavBusAdImageUrl,
+            createPreviewLoadQueue
         };
         return;
     }
@@ -1142,6 +1224,168 @@
     const isPreviewImageUrl = globalThis.__JAVBUS_TRACKER_IS_PREVIEW_IMAGE_URL__ || ((url) => /\.(jpe?g|png|webp|avif|gif)(?=([?#].*)?$)/i.test(url));
     const resolveLargePreviewImageUrl = globalThis.__JAVBUS_TRACKER_RESOLVE_LARGE_PREVIEW_IMAGE_URL__ || ((imageUrl) => imageUrl);
     const planPreviewRows = globalThis.__JAVBUS_TRACKER_PLAN_PREVIEW_ROWS__;
+    const getSamplePreviewLoadingAttributes = globalThis.__JAVBUS_TRACKER_GET_SAMPLE_PREVIEW_LOADING_ATTRIBUTES__ || ((index) => ({
+        loading: 'eager',
+        decoding: 'async',
+        fetchPriority: index < 5 ? 'high' : 'low'
+    }));
+    const extractPreviewOrigin = globalThis.__JAVBUS_TRACKER_EXTRACT_PREVIEW_ORIGIN__ || (() => '');
+    const isJavBusAdImageUrl = globalThis.__JAVBUS_TRACKER_IS_JAVBUS_AD_IMAGE_URL__ || (() => false);
+    const createPreviewLoadQueue = globalThis.__JAVBUS_TRACKER_CREATE_PREVIEW_LOAD_QUEUE__;
+    const SAMPLE_PREVIEW_MAX_CONCURRENT = 5;
+    const SAMPLE_PREVIEW_LOAD_TIMEOUT_MS = 20000;
+    const preconnectedOrigins = new Set();
+    let samplePreviewStylesInjected = false;
+    let samplePreviewLoadQueue = null;
+
+    function getSamplePreviewLoadQueue() {
+        if (!samplePreviewLoadQueue && typeof createPreviewLoadQueue === 'function') {
+            samplePreviewLoadQueue = createPreviewLoadQueue(SAMPLE_PREVIEW_MAX_CONCURRENT);
+        }
+        return samplePreviewLoadQueue;
+    }
+
+    function ensurePreviewPreconnect(url) {
+        if (typeof document === 'undefined') return;
+        const origin = extractPreviewOrigin(url, location.href);
+        if (!origin || origin === location.origin || preconnectedOrigins.has(origin)) return;
+        const host = document.head || document.documentElement;
+        if (!host) return;
+        preconnectedOrigins.add(origin);
+
+        const dnsPrefetch = document.createElement('link');
+        dnsPrefetch.rel = 'dns-prefetch';
+        dnsPrefetch.href = origin;
+        host.appendChild(dnsPrefetch);
+
+        const preconnect = document.createElement('link');
+        preconnect.rel = 'preconnect';
+        preconnect.href = origin;
+        preconnect.crossOrigin = 'anonymous';
+        host.appendChild(preconnect);
+    }
+
+    function ensureSamplePreviewStyles() {
+        if (samplePreviewStylesInjected || typeof GM_addStyle !== 'function') return;
+        samplePreviewStylesInjected = true;
+        GM_addStyle(`
+            @keyframes jt-preview-shimmer {
+                0% { background-position: 200% 0; }
+                100% { background-position: -200% 0; }
+            }
+            #sample-waterfall {
+                display: flex !important;
+                flex-wrap: wrap;
+                align-items: flex-start;
+                gap: 8px;
+                width: 100%;
+                /* 卡片最小宽度按五列计算，宽图和竖图仍可采用不同宽度 */
+                max-width: 1832px;
+                margin: 0 0 12px;
+            }
+            #sample-waterfall .sample-box.jt-large-preview {
+                display: block !important;
+                box-sizing: border-box;
+                flex: 1 1 max(280px, calc((100% - 32px) / 5));
+                min-width: 0;
+                max-width: 100%;
+                width: auto !important;
+                height: auto !important;
+                margin: 0 !important;
+                float: none !important;
+                overflow: hidden;
+                border-radius: 4px;
+            }
+            #sample-waterfall.jt-preview-measured .sample-box.jt-large-preview {
+                flex: 0 0 var(--jt-preview-width);
+                width: var(--jt-preview-width) !important;
+            }
+            #sample-waterfall .sample-box.jt-large-preview .photo-frame {
+                display: flex;
+                justify-content: center;
+                width: 100% !important;
+                height: auto !important;
+                margin: 0 !important;
+                line-height: 0;
+            }
+            #sample-waterfall .sample-box.jt-large-preview.jt-preview-loading .photo-frame {
+                min-height: 160px;
+                background: linear-gradient(90deg, #f2f2f2 25%, #e6e6e6 50%, #f2f2f2 75%);
+                background-size: 200% 100%;
+                animation: jt-preview-shimmer 1.2s ease-in-out infinite;
+            }
+            #sample-waterfall .sample-box.jt-large-preview img {
+                width: 100% !important;
+                max-width: 100% !important;
+                height: auto !important;
+                display: block;
+                opacity: 1;
+                transition: opacity .18s ease, transform .18s ease;
+            }
+            #sample-waterfall .sample-box.jt-large-preview.jt-preview-loading img {
+                opacity: 0;
+            }
+            #sample-waterfall .sample-box.jt-large-preview.jt-preview-loading.jt-preview-has-thumb img {
+                opacity: 0.6;
+                filter: blur(2px);
+            }
+            #sample-waterfall .sample-box.jt-large-preview:hover img {
+                transform: scale(1.025);
+            }
+            #jt-preview-status {
+                margin: -2px 0 8px;
+                color: #777;
+                font-size: 12px;
+            }
+            #jt-preview-status.jt-preview-status-success {color: #3c763d;}
+            #jt-preview-status.jt-preview-status-error {color: #a94442;}
+        `);
+    }
+
+    function cancelImageLoad(img) {
+        if (!img || img.nodeType !== 1) return;
+        try {
+            img.removeAttribute('srcset');
+            img.removeAttribute('data-src');
+            img.removeAttribute('src');
+        } catch (error) { }
+    }
+
+    function stripJavBusAdNode(root) {
+        if (!root || root.nodeType !== 1) return;
+        if (root.matches && root.matches('.ad-box')) {
+            root.querySelectorAll('img').forEach(cancelImageLoad);
+            root.remove();
+            return;
+        }
+        if (root.tagName === 'IMG') {
+            const rawSrc = root.getAttribute('src') || root.currentSrc || '';
+            if (isJavBusAdImageUrl(rawSrc)) {
+                cancelImageLoad(root);
+                const adBox = root.closest && root.closest('.ad-box');
+                if (adBox) adBox.remove();
+            }
+            return;
+        }
+        if (typeof root.querySelectorAll === 'function') {
+            root.querySelectorAll('.ad-box').forEach((adBox) => {
+                adBox.querySelectorAll('img').forEach(cancelImageLoad);
+                adBox.remove();
+            });
+            root.querySelectorAll('img').forEach((img) => {
+                const rawSrc = img.getAttribute('src') || img.currentSrc || '';
+                if (isJavBusAdImageUrl(rawSrc)) {
+                    cancelImageLoad(img);
+                }
+            });
+        }
+    }
+
+    function isJavBusFamilyHost() {
+        const host = String(location.hostname || '').toLowerCase();
+        if (!host || /javdb/i.test(host)) return false;
+        return /(?:javbus|bus|javsee|seejav|avmoo|avsox)/i.test(host);
+    }
 
     function getPreviewSource() {
         const configured = String(GM_getValue(PREVIEW_SOURCE_KEY, 'javdb') || '').toLowerCase();
@@ -1822,35 +2066,128 @@
         }
 
         static enhanceSamplePreviewImages() {
-            $('#sample-waterfall>a').each((index, element) => {
-                const image = $(element).find('img')[0];
+            const container = document.getElementById('sample-waterfall');
+            if (!container) return;
+
+            ensureSamplePreviewStyles();
+            const links = Array.from(container.querySelectorAll(':scope > a'));
+            if (!links.length) return;
+
+            const queue = getSamplePreviewLoadQueue();
+            links.forEach((element, index) => {
+                const image = element.querySelector('img');
                 if (!image) return;
 
-                const sourceUrl = image.currentSrc || image.src || image.getAttribute('data-src');
+                const rawAttrSrc = image.getAttribute('src') || '';
+                const sourceUrl = element.dataset.thumbnail || rawAttrSrc || image.currentSrc || image.getAttribute('data-src') || '';
                 const largeSrc = resolveLargePreviewImageUrl(sourceUrl, element.href);
                 if (!largeSrc) return;
 
+                ensurePreviewPreconnect(largeSrc);
+
                 element.href = largeSrc;
                 element.classList.add('jt-large-preview');
-                image.loading = 'lazy';
-                image.decoding = 'async';
+
+                const loadAttrs = getSamplePreviewLoadingAttributes(index, SAMPLE_PREVIEW_MAX_CONCURRENT);
+                image.loading = loadAttrs.loading;
+                image.decoding = loadAttrs.decoding;
+                if ('fetchPriority' in image) {
+                    image.fetchPriority = loadAttrs.fetchPriority;
+                } else {
+                    image.setAttribute('fetchpriority', loadAttrs.fetchPriority);
+                }
+
                 if (!image._jtPreviewLayoutObserved) {
                     image.addEventListener('load', () => this.scheduleSamplePreviewLayout());
                     image._jtPreviewLayoutObserved = true;
                 }
+
                 const thumbnailSrc = element.dataset.thumbnail || sourceUrl;
                 if (isPreviewImageUrl(thumbnailSrc) && thumbnailSrc !== largeSrc) {
                     element.dataset.thumbnail = thumbnailSrc;
-                    image.onerror = () => {
-                        image.onerror = null;
-                        image.dataset.largePreviewFailed = largeSrc;
-                        image.src = thumbnailSrc;
-                    };
                 }
-                if (image.dataset.largePreviewFailed !== largeSrc && largeSrc !== image.src) {
+
+                if (image.dataset.largePreviewFailed === largeSrc) {
+                    element.classList.remove('jt-preview-loading', 'jt-preview-has-thumb');
+                    delete image.dataset.jtLargePending;
+                    return;
+                }
+
+                if (image.dataset.jtLargeTarget === largeSrc) return;
+
+                const alreadyLoadedLarge = image.currentSrc === largeSrc && image.complete && image.naturalWidth > 0;
+                if (alreadyLoadedLarge) {
+                    image.dataset.jtLargeTarget = largeSrc;
+                    delete image.dataset.jtLargePending;
+                    element.classList.remove('jt-preview-loading', 'jt-preview-has-thumb');
+                    return;
+                }
+
+                image.dataset.jtLargeTarget = largeSrc;
+                image.dataset.jtLargePending = '1';
+                element.classList.add('jt-preview-loading');
+
+                const hasLoadedThumbnail = image.complete && image.naturalWidth > 0 && rawAttrSrc && rawAttrSrc !== largeSrc;
+                if (hasLoadedThumbnail) {
+                    element.classList.add('jt-preview-has-thumb');
+                } else if (rawAttrSrc && rawAttrSrc !== largeSrc) {
+                    // 趁早取消尚未下完的低清缩略图请求，避免继续占用主站 HTTP/2 流。
+                    cancelImageLoad(image);
+                } else {
+                    image.removeAttribute('srcset');
+                    image.removeAttribute('data-src');
+                }
+
+                const startLargeLoad = (done) => {
+                    let settled = false;
+                    let timeoutId = null;
+                    const finalize = () => {
+                        if (settled) return;
+                        settled = true;
+                        if (timeoutId) {
+                            clearTimeout(timeoutId);
+                            timeoutId = null;
+                        }
+                        image.removeEventListener('load', onLoad);
+                        image.removeEventListener('error', onError);
+                        if (typeof done === 'function') done();
+                    };
+
+                    const onLoad = () => {
+                        delete image.dataset.jtLargePending;
+                        element.classList.remove('jt-preview-loading', 'jt-preview-has-thumb');
+                        this.scheduleSamplePreviewLayout();
+                        finalize();
+                    };
+
+                    const onError = () => {
+                        delete image.dataset.jtLargePending;
+                        element.classList.remove('jt-preview-loading', 'jt-preview-has-thumb');
+                        image.dataset.largePreviewFailed = largeSrc;
+                        if (isPreviewImageUrl(thumbnailSrc) && thumbnailSrc !== largeSrc) {
+                            image.src = thumbnailSrc;
+                        }
+                        this.scheduleSamplePreviewLayout();
+                        finalize();
+                    };
+
+                    image.addEventListener('load', onLoad);
+                    image.addEventListener('error', onError);
+                    timeoutId = setTimeout(finalize, SAMPLE_PREVIEW_LOAD_TIMEOUT_MS);
+
                     image.removeAttribute('srcset');
                     image.removeAttribute('data-src');
                     image.src = largeSrc;
+
+                    if (image.complete && image.naturalWidth > 0 && (image.currentSrc === largeSrc || image.src === largeSrc)) {
+                        onLoad();
+                    }
+                };
+
+                if (queue) {
+                    queue.enqueue(`${index}:${largeSrc}`, startLargeLoad);
+                } else {
+                    startLargeLoad();
                 }
             });
             this.observeSamplePreviewLayout();
@@ -1866,7 +2203,7 @@
 
                 const sizes = items.map((item) => {
                     const image = item.querySelector('img');
-                    return image && image.complete && image.naturalWidth
+                    return image && image.dataset.jtLargePending !== '1' && image.complete && image.naturalWidth
                         ? { width: image.naturalWidth, height: image.naturalHeight }
                         : { width: 800, height: 450 };
                 });
@@ -1950,8 +2287,8 @@
         }
 
         static autoLoadPreviewImages(avid, javdbDataPromise) {
-            setTimeout(async () => {
-                if ($('#sample-waterfall>a').length > 0) {
+            (async () => {
+                if (document.querySelectorAll('#sample-waterfall > a').length > 0) {
                     this.enhanceSamplePreviewImages();
                     return;
                 }
@@ -1973,7 +2310,7 @@
                     }
                     const previewImages = previewResult.images;
 
-                    if ($('#sample-waterfall>a').length > 0) {
+                    if (document.querySelectorAll('#sample-waterfall > a').length > 0) {
                         this.enhanceSamplePreviewImages();
                         this.setPreviewStatus('');
                         return;
@@ -1986,6 +2323,7 @@
                     const container = this.ensureSamplePreviewContainer();
                     if (!container) return;
                     previewImages.forEach(({ large, thumbnail }, index) => {
+                        ensurePreviewPreconnect(large);
                         const link = document.createElement('a');
                         link.className = 'sample-box jt-external-preview';
                         link.href = large;
@@ -1995,11 +2333,11 @@
                         const frame = document.createElement('div');
                         frame.className = 'photo-frame';
                         const image = document.createElement('img');
-                        image.src = thumbnail;
                         image.alt = `${avid} ${sourceInfo.label} 预览图 ${index + 1}`;
                         image.title = image.alt;
-                        image.loading = 'lazy';
-                        image.decoding = 'async';
+                        const loadAttrs = getSamplePreviewLoadingAttributes(index, SAMPLE_PREVIEW_MAX_CONCURRENT);
+                        image.loading = loadAttrs.loading;
+                        image.decoding = loadAttrs.decoding;
                         frame.appendChild(image);
                         link.appendChild(frame);
                         container.appendChild(link);
@@ -2022,7 +2360,7 @@
                         this.setPreviewStatus('JavDB 预览图加载失败', 'error');
                     }
                 }
-            }, 800);
+            })();
         }
 
         static collapseMagnetTable() {
@@ -2049,61 +2387,10 @@
         static javBusScript() {
             let a3 = this.waterfallButton();
             if ((/(JavBus|AVMOO|AVSOX)/g).test(document.title) || $("footer:contains('JavBus')").length) {
+                ensureSamplePreviewStyles();
                 GM_addStyle(`
                     .info p {line-height: 18px!important;}
                     .screencap img{	width:100%;	max-width: 1000px;}
-                    #sample-waterfall {
-                        display: flex !important;
-                        flex-wrap: wrap;
-                        align-items: flex-start;
-                        gap: 8px;
-                        width: 100%;
-                        /* 卡片最小宽度按五列计算，宽图和竖图仍可采用不同宽度 */
-                        max-width: 1832px;
-                        margin: 0 0 12px;
-                    }
-                    #sample-waterfall .sample-box.jt-large-preview {
-                        display: block !important;
-                        box-sizing: border-box;
-                        flex: 1 1 max(280px, calc((100% - 32px) / 5));
-                        min-width: 0;
-                        max-width: 100%;
-                        width: auto !important;
-                        height: auto !important;
-                        margin: 0 !important;
-                        float: none !important;
-                        overflow: hidden;
-                        border-radius: 4px;
-                    }
-                    #sample-waterfall.jt-preview-measured .sample-box.jt-large-preview {
-                        flex: 0 0 var(--jt-preview-width);
-                        width: var(--jt-preview-width) !important;
-                    }
-                    #sample-waterfall .sample-box.jt-large-preview .photo-frame {
-                        display: flex;
-                        justify-content: center;
-                        width: 100% !important;
-                        height: auto !important;
-                        margin: 0 !important;
-                        line-height: 0;
-                    }
-                    #sample-waterfall .sample-box.jt-large-preview img {
-                        width: 100% !important;
-                        max-width: 100% !important;
-                        height: auto !important;
-                        display: block;
-                        transition: transform .18s ease;
-                    }
-                    #sample-waterfall .sample-box.jt-large-preview:hover img {
-                        transform: scale(1.025);
-                    }
-                    #jt-preview-status {
-                        margin: -2px 0 8px;
-                        color: #777;
-                        font-size: 12px;
-                    }
-                    #jt-preview-status.jt-preview-status-success {color: #3c763d;}
-                    #jt-preview-status.jt-preview-status-error {color: #a94442;}
                     .jt-magnet-actions {
                         display: inline-flex;
                         align-items: center;
@@ -2660,7 +2947,74 @@
         })()
     };
 
+    function bootstrapEarlyDetailOptimizations() {
+        if (!isJavBusFamilyHost() || typeof document === 'undefined') return null;
+
+        const isLikelyDetailPath = /^\/[A-Za-z0-9]+-[A-Za-z0-9_-]+$/.test(location.pathname || '');
+        if (isLikelyDetailPath) {
+            ensurePreviewPreconnect('https://awsimgsrc.dmm.co.jp/');
+            ensureSamplePreviewStyles();
+        }
+
+        let earlyObserver = null;
+        let sampleCheckScheduled = false;
+        const scheduleSampleEnhance = () => {
+            if (sampleCheckScheduled) return;
+            sampleCheckScheduled = true;
+            Promise.resolve().then(() => {
+                sampleCheckScheduled = false;
+                if (document.querySelector('#sample-waterfall > a')) {
+                    Jav.enhanceSamplePreviewImages();
+                }
+            });
+        };
+
+        const processAddedNode = (node) => {
+            if (!node || node.nodeType !== 1) return;
+            stripJavBusAdNode(node);
+            if (
+                node.id === 'sample-waterfall' ||
+                (node.matches && node.matches('#sample-waterfall > a, a.sample-box')) ||
+                (typeof node.querySelector === 'function' && node.querySelector('#sample-waterfall > a'))
+            ) {
+                scheduleSampleEnhance();
+            }
+        };
+
+        if (document.body) {
+            stripJavBusAdNode(document.body);
+            if (document.querySelector('#sample-waterfall > a')) {
+                Jav.enhanceSamplePreviewImages();
+            }
+        }
+
+        const observeRoot = document.body || document.documentElement;
+        if (document.readyState === 'loading' && typeof MutationObserver !== 'undefined' && observeRoot) {
+            earlyObserver = new MutationObserver((mutations) => {
+                for (const mutation of mutations) {
+                    for (const node of mutation.addedNodes) {
+                        processAddedNode(node);
+                    }
+                }
+            });
+            earlyObserver.observe(observeRoot, { childList: true, subtree: true });
+        }
+
+        return () => {
+            if (earlyObserver) {
+                earlyObserver.disconnect();
+                earlyObserver = null;
+            }
+        };
+    }
+
+    let mainRunExecuted = false;
     function mainRun() {
+        if (mainRunExecuted) return;
+        mainRunExecuted = true;
+        if (typeof stopEarlyObserver === 'function') {
+            stopEarlyObserver();
+        }
         Common.init();
 
         if ((/(JavBus|AVMOO|AVSOX)/g).test(document.title) || $("footer:contains('JavBus')").length) {
@@ -2676,5 +3030,11 @@
 
         Jav.javDBScript();
     }
-    mainRun();
+
+    const stopEarlyObserver = bootstrapEarlyDetailOptimizations();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', mainRun, { once: true });
+    } else {
+        mainRun();
+    }
 })();

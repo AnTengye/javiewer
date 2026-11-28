@@ -388,3 +388,81 @@ test('preview rows preserve different original sizes without making images tiny'
     }
     assert.equal(planPreviewRows(sizes.slice(0, 2), 370).length, 2);
 });
+
+test('sample preview loading attributes prioritize leading row eagerly', () => {
+    const { getSamplePreviewLoadingAttributes } = loadTracker();
+
+    assert.deepEqual({ ...getSamplePreviewLoadingAttributes(0, 5) }, {
+        loading: 'eager',
+        decoding: 'async',
+        fetchPriority: 'high'
+    });
+    assert.deepEqual({ ...getSamplePreviewLoadingAttributes(4, 5) }, {
+        loading: 'eager',
+        decoding: 'async',
+        fetchPriority: 'high'
+    });
+    assert.deepEqual({ ...getSamplePreviewLoadingAttributes(5, 5) }, {
+        loading: 'eager',
+        decoding: 'async',
+        fetchPriority: 'low'
+    });
+});
+
+test('extractPreviewOrigin parses valid origins and rejects non-http URLs', () => {
+    const { extractPreviewOrigin } = loadTracker();
+
+    assert.equal(
+        extractPreviewOrigin('https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/idpc00019/idpc00019jp-1.jpg'),
+        'https://awsimgsrc.dmm.co.jp'
+    );
+    assert.equal(
+        extractPreviewOrigin('/pics/sample/cpai_1.jpg', 'https://www.javbus.com/IDPC-019'),
+        'https://www.javbus.com'
+    );
+    assert.equal(extractPreviewOrigin('javascript:void(0)'), '');
+    assert.equal(extractPreviewOrigin(''), '');
+});
+
+test('isJavBusAdImageUrl identifies banner ads without matching movie media', () => {
+    const { isJavBusAdImageUrl } = loadTracker();
+
+    assert.equal(isJavBusAdImageUrl('/forum/data/attachment/forum/ads/od_20261125_1.jpg'), true);
+    assert.equal(isJavBusAdImageUrl('https://www.javbus.com/ads/lb_728x90_1.gif'), true);
+    assert.equal(isJavBusAdImageUrl('/pics/sample/cpai_1.jpg'), false);
+    assert.equal(isJavBusAdImageUrl('/pics/cover/cpai_b.jpg'), false);
+    assert.equal(isJavBusAdImageUrl('https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/idpc00019/idpc00019jp-1.jpg'), false);
+});
+
+test('preview load queue bounds concurrency, deduplicates keys, and advances as images settle', () => {
+    const { createPreviewLoadQueue } = loadTracker();
+    const queue = createPreviewLoadQueue(2);
+    const started = [];
+    const finishers = [];
+
+    const makeTask = (id) => (done) => {
+        started.push(id);
+        finishers.push(done);
+    };
+
+    assert.equal(queue.enqueue('img-1', makeTask(1)), true);
+    assert.equal(queue.enqueue('img-1', makeTask(99)), false);
+    assert.equal(queue.enqueue('img-2', makeTask(2)), true);
+    assert.equal(queue.enqueue('img-3', makeTask(3)), true);
+    assert.equal(queue.enqueue('img-4', () => { throw new Error('boom'); }), true);
+    assert.equal(queue.enqueue('img-5', makeTask(5)), true);
+
+    assert.deepEqual(started, [1, 2]);
+    assert.deepEqual({ ...queue.stats() }, { active: 2, pending: 3, tracked: 5 });
+
+    finishers[0]();
+    assert.deepEqual(started, [1, 2, 3]);
+
+    finishers[1]();
+    // img-4 throws synchronously and must release its slot immediately so img-5 starts.
+    assert.deepEqual(started, [1, 2, 3, 5]);
+
+    finishers[2]();
+    finishers[3]();
+    assert.deepEqual({ ...queue.stats() }, { active: 0, pending: 0, tracked: 5 });
+});
