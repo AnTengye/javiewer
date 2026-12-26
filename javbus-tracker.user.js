@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavBus 影视追踪助手
 // @namespace    http://tampermonkey.net/
-// @version      2.9.1
+// @version      2.10.0
 // @description  自动检索JavBus页面影视列表显示浏览状态，并集成原 JAV老司机 的瀑布流、排版优化及多站评分。
 // @author       Antengye
 // @include        *://*javbus.com/*
@@ -15,6 +15,7 @@
 // @grant        GM_getValue
 // @grant        GM_listValues
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_addStyle
 // @grant        GM_setClipboard
 // @grant        GM_registerMenuCommand
@@ -32,14 +33,20 @@
     const CONFIG = {
         API_BASE: 'https://f.bigorange.work',
         CACHE_EXPIRY_DAYS: 30,
-        BATCH_SIZE: 50,          // 每批次查询的番号数量
-        DEBOUNCE_DELAY: 500,     // 防抖延迟（毫秒）
-        OBSERVER_THROTTLE: 1000, // MutationObserver 节流时间（毫秒）
+        BATCH_SIZE: 50,                   // 每批次查询的番号数量
+        DEBOUNCE_DELAY: 500,              // 防抖延迟（毫秒）
+        OBSERVER_THROTTLE: 1000,          // MutationObserver 节流时间（毫秒）
+        API_TIMEOUT: 15000,               // 普通接口超时（毫秒）
+        DETAIL_QUERY_TIMEOUT: 5000,       // 详情页前置查询超时，避免长期阻塞上报
         ENABLE_CONSOLE_LOG: true,
         CLICK_REFRESH_DELAY: 5000,
+        CLICK_REFRESH_MAX_WAIT: 15000,    // 连续点击时的最长等待时间（毫秒）
+        UNCONFIRMED_REFRESH_MAX_RETRIES: 3, // 点击后仍返回 viewed:false 时的额外重试上限
+        LIST_QUERY_MAX_RETRIES: 3,        // 列表常规批量查询失败的最大重试次数
         RETRY_BASE_DELAY: 5000,
         RETRY_MAX_DELAY: 60000,
-        PENDING_TRACK_PREFIX: 'jt_pending_track_'
+        PENDING_TRACK_PREFIX: 'jt_pending_track_',
+        VIEWED_SYNC_KEY: 'jt_viewed_sync_event'
     };
 
     function normalizeCode(code) {
@@ -93,6 +100,87 @@
 
     function batchItems(result) {
         return result && Array.isArray(result.items) ? result.items : [];
+    }
+
+    function buildViewedStatus(code, existing = null, nowMs = Date.now()) {
+        const normalized = normalizeCode(code);
+        if (!normalized) return null;
+        const viewTime = Math.floor(nowMs / 1000);
+        const base = existing && typeof existing === 'object' ? existing : {};
+        return {
+            ...base,
+            code: normalized,
+            viewed: true,
+            view_time: Number.isFinite(base.view_time)
+                ? Math.max(base.view_time, viewTime)
+                : viewTime
+        };
+    }
+
+    function mergeStatusWithLocalViewed(item, localViewedTimeSec) {
+        if (!item || typeof item !== 'object') return item;
+        if (!Number.isFinite(localViewedTimeSec) || item.viewed) return item;
+        return {
+            ...item,
+            viewed: true,
+            view_time: Number.isFinite(item.view_time)
+                ? Math.max(item.view_time, localViewedTimeSec)
+                : localViewedTimeSec
+        };
+    }
+
+    function createViewedSyncChannel({
+        storage,
+        addValueChangeListener = typeof GM_addValueChangeListener === 'function'
+            ? GM_addValueChangeListener
+            : null,
+        key = CONFIG.VIEWED_SYNC_KEY,
+        now = Date.now
+    }) {
+        let sequence = 0;
+        let lastPublishedNonce = null;
+
+        const publish = (code, viewTimeSec) => {
+            const normalized = normalizeCode(code);
+            if (!normalized) return null;
+            const ts = now();
+            const viewTime = Number.isFinite(viewTimeSec) ? viewTimeSec : Math.floor(ts / 1000);
+            sequence += 1;
+            const nonce = `${ts}-${sequence}-${Math.random().toString(36).slice(2, 8)}`;
+            const payload = {
+                code: normalized,
+                view_time: viewTime,
+                ts,
+                nonce
+            };
+            lastPublishedNonce = nonce;
+            storage.set(key, payload);
+            return payload;
+        };
+
+        const subscribe = (handler) => {
+            if (typeof addValueChangeListener !== 'function' || typeof handler !== 'function') {
+                return null;
+            }
+            return addValueChangeListener(key, (_name, _oldValue, newValue, remote) => {
+                if (!newValue || typeof newValue !== 'object') return;
+                if (newValue.nonce && newValue.nonce === lastPublishedNonce) return;
+                const code = normalizeCode(newValue.code);
+                if (!code) return;
+                const ts = Number.isFinite(newValue.ts) ? newValue.ts : now();
+                const viewTime = Number.isFinite(newValue.view_time)
+                    ? newValue.view_time
+                    : Math.floor(ts / 1000);
+                handler({
+                    code,
+                    view_time: viewTime,
+                    ts,
+                    remote: Boolean(remote)
+                });
+            });
+        };
+
+        return { publish, subscribe };
     }
 
     function getLargePreviewImageUrl(url) {
@@ -267,12 +355,14 @@
     function createTrackOutbox({
         storage,
         request,
+        onSuccess = null,
         now = Date.now,
         schedule = setTimeout,
         cancel = clearTimeout,
         logger
     }) {
         let retryTimer = null;
+        const inFlight = new Set();
 
         const listRecords = () => storage.list()
             .filter((key) => key.startsWith(CONFIG.PENDING_TRACK_PREFIX))
@@ -295,12 +385,21 @@
         };
 
         const sendRecord = async (record, historical) => {
+            if (inFlight.has(record.code)) return false;
+            inFlight.add(record.code);
             try {
                 await request(record.code);
                 storage.remove(pendingTrackKey(record.code));
                 logger.log(historical
                     ? `检测到上一次有上传失败数据，已成功重试: ${record.code}`
                     : `已上报查看: ${record.code}`);
+                if (typeof onSuccess === 'function') {
+                    try {
+                        onSuccess(record.code, { historical });
+                    } catch (callbackError) {
+                        logger.warn(`上报后状态同步回调异常: ${errorMessage(callbackError)}`);
+                    }
+                }
                 return true;
             } catch (error) {
                 const attempts = Number(record.attempts || 0) + 1;
@@ -314,6 +413,8 @@
                 });
                 logger.warn(`网络异常，已保存待补报记录，将在 ${delay / 1000} 秒后重试: ${record.code}`);
                 return false;
+            } finally {
+                inFlight.delete(record.code);
             }
         };
 
@@ -325,7 +426,7 @@
                 if (!isValid(item)) {
                     storage.remove(item.key);
                     logger.warn(`已清理损坏的待补报记录: ${item.key}`);
-                } else if (item.value.nextRetryAt <= now()) {
+                } else if (item.value.nextRetryAt <= now() && !inFlight.has(item.value.code)) {
                     due.push(item.value);
                 }
             }
@@ -348,7 +449,7 @@
                 createdAt: now(),
                 updatedAt: now(),
                 attempts: 0,
-                nextRetryAt: now(),
+                nextRetryAt: now() + CONFIG.RETRY_BASE_DELAY,
                 lastError: ''
             };
 
@@ -364,18 +465,43 @@
     function createReadRefreshCoordinator({
         query,
         apply,
+        now = Date.now,
         schedule = setTimeout,
         cancel = clearTimeout,
+        maxWait = CONFIG.CLICK_REFRESH_MAX_WAIT,
+        maxUnconfirmedRetries = CONFIG.UNCONFIRMED_REFRESH_MAX_RETRIES,
         logger
     }) {
         const queued = new Set();
+        const unconfirmedAttempts = new Map();
+        const unconfirmedMeta = new Map();
+        const visibleRetryWindowMs = 5 * 60 * 1000;
         let timer = null;
         let refreshing = false;
         let failures = 0;
+        let firstQueuedAt = null;
+
+        const cancelTimer = () => {
+            if (timer) {
+                cancel(timer);
+                timer = null;
+            }
+        };
 
         const arm = (delay = CONFIG.CLICK_REFRESH_DELAY) => {
-            if (timer) cancel(timer);
-            timer = schedule(flush, delay);
+            cancelTimer();
+            timer = schedule(flush, Math.max(0, delay));
+        };
+
+        const armForCollect = () => {
+            const currentTime = now();
+            if (firstQueuedAt === null) {
+                firstQueuedAt = currentTime;
+            }
+            const remainingMaxWait = Number.isFinite(maxWait) && maxWait > 0
+                ? Math.max(0, maxWait - (currentTime - firstQueuedAt))
+                : CONFIG.CLICK_REFRESH_DELAY;
+            arm(Math.min(CONFIG.CLICK_REFRESH_DELAY, remainingMaxWait));
         };
 
         const flush = async () => {
@@ -383,9 +509,13 @@
             if (refreshing || queued.size === 0) return;
 
             refreshing = true;
+            firstQueuedAt = null;
             const batch = [...queued];
             batch.forEach((code) => queued.delete(code));
-            logger.log(`5 秒内无新增点击，批量刷新 ${batch.length} 条已读状态`);
+            logger.log(`批量刷新 ${batch.length} 条已读状态`);
+
+            let hadFailure = false;
+            let hadUnconfirmed = false;
 
             try {
                 const results = await query(batch);
@@ -396,22 +526,58 @@
                     const code = normalizeCode(item && item.code);
                     if (!code || !requested.has(code)) continue;
                     returned.add(code);
-                    apply({ ...item, code });
+
+                    if (item.viewed) {
+                        unconfirmedAttempts.delete(code);
+                        unconfirmedMeta.delete(code);
+                        apply({ ...item, code });
+                    } else {
+                        const existingMeta = unconfirmedMeta.get(code) || {
+                            firstSeenAt: now(),
+                            visibleChecks: 0
+                        };
+                        unconfirmedMeta.set(code, existingMeta);
+                        const attempts = (unconfirmedAttempts.get(code) || 0) + 1;
+                        unconfirmedAttempts.set(code, attempts);
+                        if (attempts <= maxUnconfirmedRetries) {
+                            queued.add(code);
+                            hadUnconfirmed = true;
+                        }
+                    }
                 }
 
                 for (const code of batch) {
-                    if (!returned.has(code)) queued.add(code);
+                    if (!returned.has(code)) {
+                        queued.add(code);
+                        hadFailure = true;
+                    }
                 }
-                failures = returned.size === batch.length ? 0 : failures + 1;
+                failures = hadFailure ? failures + 1 : 0;
             } catch (error) {
                 batch.forEach((code) => queued.add(code));
                 failures += 1;
+                hadFailure = true;
             } finally {
                 refreshing = false;
                 if (queued.size > 0) {
-                    const delay = retryDelay(failures);
-                    logger.warn(`列表状态刷新失败，将在 ${delay / 1000} 秒后重试 ${queued.size} 条记录`);
-                    arm(delay);
+                    if (hadFailure || hadUnconfirmed) {
+                        const retryAttempt = hadFailure
+                            ? failures
+                            : Math.max(1, ...[...queued].map((code) => unconfirmedAttempts.get(code) || 1));
+                        const hasFreshClicks = [...queued].some((code) => !unconfirmedAttempts.has(code));
+                        const backoffDelay = retryDelay(retryAttempt);
+                        const delay = hasFreshClicks
+                            ? Math.min(backoffDelay, CONFIG.CLICK_REFRESH_DELAY)
+                            : backoffDelay;
+                        logger.warn(
+                            hadFailure
+                                ? `列表状态刷新失败，将在 ${delay / 1000} 秒后重试 ${queued.size} 条记录`
+                                : `部分点击记录尚未确认已读，将在 ${delay / 1000} 秒后复核 ${queued.size} 条记录`
+                        );
+                        arm(delay);
+                    } else {
+                        armForCollect();
+                    }
                 }
             }
         };
@@ -419,11 +585,52 @@
         const collect = (code) => {
             const normalized = normalizeCode(code);
             if (!normalized) return;
+            unconfirmedAttempts.delete(normalized);
+            unconfirmedMeta.delete(normalized);
             queued.add(normalized);
-            arm();
+            if (!refreshing) {
+                armForCollect();
+            }
         };
 
-        return { collect, flush, pending: () => [...queued] };
+        const markConfirmed = (code) => {
+            const normalized = normalizeCode(code);
+            if (!normalized) return;
+            queued.delete(normalized);
+            unconfirmedAttempts.delete(normalized);
+            unconfirmedMeta.delete(normalized);
+            if (queued.size === 0) {
+                firstQueuedAt = null;
+                cancelTimer();
+            }
+        };
+
+        const refreshOnVisible = () => {
+            const currentTime = now();
+            for (const [code, meta] of [...unconfirmedMeta.entries()]) {
+                if (currentTime - meta.firstSeenAt > visibleRetryWindowMs || meta.visibleChecks >= 2) {
+                    unconfirmedMeta.delete(code);
+                    continue;
+                }
+                meta.visibleChecks += 1;
+                unconfirmedAttempts.delete(code);
+                queued.add(code);
+            }
+            if (queued.size > 0 && !refreshing) {
+                cancelTimer();
+                return flush();
+            }
+            return Promise.resolve();
+        };
+
+        return {
+            collect,
+            flush,
+            markConfirmed,
+            refreshOnVisible,
+            pending: () => [...queued],
+            unconfirmed: () => [...unconfirmedMeta.keys()]
+        };
     }
 
     // ==================== 样式定义 ====================
@@ -596,8 +803,11 @@
     /**
      * 发起API请求
      */
-    function apiRequest(path, data) {
+    function apiRequest(path, data, options = {}) {
         const url = `${CONFIG.API_BASE}${path}`;
+        const timeout = Number.isFinite(options.timeout) && options.timeout > 0
+            ? options.timeout
+            : CONFIG.API_TIMEOUT;
         strategyLog.log(`请求: ${url}`, data);
 
         return new Promise((resolve, reject) => {
@@ -609,7 +819,7 @@
                     'Accept': 'application/json'
                 },
                 data: JSON.stringify(data),
-                timeout: 30000,
+                timeout,
                 onload: (response) => {
                     strategyLog.log(`响应状态: ${response.status}`, response);
 
@@ -644,23 +854,31 @@
         });
     }
 
+    const gmStorage = createGMStorage();
+
+    const viewedSyncChannel = createViewedSyncChannel({
+        storage: gmStorage
+    });
+
     const trackOutbox = createTrackOutbox({
-        storage: createGMStorage(),
+        storage: gmStorage,
         request: (code) => apiRequest('/api/film/track', { code }),
+        onSuccess: (code) => notifyCodeViewed(code),
         logger: strategyLog
     });
 
     /**
      * 批量查询番号状态
      */
-    async function batchQueryStatus(codes) {
+    async function batchQueryStatus(codes, options = {}) {
         if (codes.length === 0) return [];
 
         try {
-            const result = await apiRequest('/api/film/batch-status', { codes });
+            const result = await apiRequest('/api/film/batch-status', { codes }, options);
             return batchItems(result);
         } catch (e) {
             strategyLog.error('批量查询失败:', e);
+            if (options.throwOnError) throw e;
             return [];
         }
     }
@@ -669,11 +887,7 @@
      * 上报查看记录
      */
     async function trackView(code) {
-        const success = await trackOutbox.enqueueAndSend(code);
-        if (success) {
-            clearCache(code);
-        }
-        return success;
+        return trackOutbox.enqueueAndSend(code);
     }
 
     /**
@@ -688,15 +902,34 @@
     }
 
     /**
-     * 节流函数
+     * 节流函数（支持冷却期结束后的尾调用，避免吞掉最后一次 DOM 变更）
      */
-    function throttle(func, limit) {
-        let inThrottle;
+    function throttle(func, limit, schedule = setTimeout) {
+        let inThrottle = false;
+        let pendingArgs = null;
+        let pendingThis = null;
+
+        const invoke = (context, args) => {
+            func.apply(context, args);
+            inThrottle = true;
+            schedule(() => {
+                inThrottle = false;
+                if (pendingArgs !== null) {
+                    const nextArgs = pendingArgs;
+                    const nextThis = pendingThis;
+                    pendingArgs = null;
+                    pendingThis = null;
+                    invoke(nextThis, nextArgs);
+                }
+            }, limit);
+        };
+
         return function (...args) {
             if (!inThrottle) {
-                func.apply(this, args);
-                inThrottle = true;
-                setTimeout(() => inThrottle = false, limit);
+                invoke(this, args);
+            } else {
+                pendingThis = this;
+                pendingArgs = args;
             }
         };
     }
@@ -757,21 +990,31 @@
         const elements = normalized ? movieItems.get(normalized) : null;
         if (!elements || elements.size === 0) return false;
 
-        for (const element of elements) callback(element);
-        return true;
+        let rendered = false;
+        for (const element of elements) {
+            if (element.isConnected === false) continue;
+            callback(element);
+            rendered = true;
+        }
+        return rendered;
     }
 
-    function collectPendingMovieCodes(movieItems, processed, pending) {
+    function isMovieItemRendered(element) {
+        if (!element) return false;
+        return element.dataset?.jtRendered === '1' || Boolean(element.querySelector?.('.jt-badge-container'));
+    }
+
+    function collectPendingMovieCodes(movieItems, processed, pending, inFlight = null) {
         for (const [code, elements] of movieItems) {
-            // 动态分页可能在番号已处理后追加同番号的新卡片。
-            // 任一当前卡片缺少徽章时，都让该番号重新进入处理队列。
+            // 动态分页或瀑布流首屏替换可能生成尚未渲染的新卡片。
+            // 任一当前卡片缺少渲染标记时，都让该番号重新进入处理队列。
             const hasUnrenderedItem = [...elements].some(
-                (element) => !element.querySelector('.jt-badge-container')
+                (element) => !isMovieItemRendered(element)
             );
             if (processed.has(code) && hasUnrenderedItem) {
                 processed.delete(code);
             }
-            if (!processed.has(code) && !pending.includes(code)) {
+            if (!processed.has(code) && !pending.includes(code) && !inFlight?.has(code)) {
                 pending.push(code);
             }
         }
@@ -868,10 +1111,9 @@
         // 移除旧的样式类
         element.classList.remove('jt-item-viewed', 'jt-item-exists');
 
-        // 确保元素有定位
-        const computedStyle = window.getComputedStyle(element);
-        if (computedStyle.position === 'static') {
-            element.style.position = 'relative';
+        // 标记当前 DOM 卡片已完成一次渲染，避免无徽章卡片每次滚动重复重扫
+        if (element.dataset) {
+            element.dataset.jtRendered = '1';
         }
 
         // 创建徽章容器
@@ -905,6 +1147,11 @@
         }
 
         if (container.children.length > 0) {
+            // 仅在需要挂载徽章时确保定位，避免对无徽章卡片强制触发回流
+            const computedStyle = window.getComputedStyle(element);
+            if (computedStyle.position === 'static') {
+                element.style.position = 'relative';
+            }
             element.appendChild(container);
         }
     }
@@ -978,98 +1225,283 @@
 
     // ==================== 核心逻辑 ====================
 
-    // 已处理的番号集合
-    const processedCodes = new Set();
-    // 待查询的番号队列
-    let pendingCodes = [];
+    function createListStatusProcessor({
+        getMovieItems: fetchMovieItems,
+        getCache: readCache,
+        setCache: writeCache,
+        query,
+        render,
+        getLocalViewedTime = () => undefined,
+        batchSize = CONFIG.BATCH_SIZE,
+        debounceDelay = CONFIG.DEBOUNCE_DELAY,
+        maxRetries = CONFIG.LIST_QUERY_MAX_RETRIES,
+        schedule = setTimeout,
+        cancel = clearTimeout,
+        logger
+    }) {
+        const processedCodes = new Set();
+        const pendingCodes = [];
+        const inFlightCodes = new Set();
+        const retryCounts = new Map();
+        const retryQueued = new Set();
+        let debounceTimer = null;
+        let retryTimer = null;
 
-    /**
-     * 处理待查询队列
-     */
-    const processPendingQueue = debounce(async () => {
-        if (pendingCodes.length === 0) return;
-
-        // 获取需要查询的番号（排除已缓存的）
-        const codesToQuery = [];
-        const cachedResults = new Map();
-
-        for (const code of pendingCodes) {
-            const cached = getCache(code);
-            if (cached) {
-                cachedResults.set(code, cached);
-            } else {
-                codesToQuery.push(code);
+        const renderStatus = (movieItems, code, rawStatus, { persistCache = false } = {}) => {
+            const merged = mergeStatusWithLocalViewed(rawStatus, getLocalViewedTime(code));
+            if (persistCache) {
+                writeCache(code, merged);
             }
-        }
-
-        // 清空队列
-        const currentBatch = [...pendingCodes];
-        pendingCodes = [];
-
-        // 应用缓存结果
-        const movieItems = getMovieItems();
-        for (const [code, status] of cachedResults) {
-            if (forEachMovieItem(movieItems, code, (element) => renderItemBadges(element, status))) {
-                // 仅在成功渲染后标记处理，避免DOM临时缺失导致后续不再补渲染
+            if (forEachMovieItem(movieItems, code, (element) => render(element, merged))) {
                 processedCodes.add(code);
+                return true;
             }
-        }
+            return false;
+        };
 
-        // 分批查询API
-        if (codesToQuery.length > 0) {
-            for (let i = 0; i < codesToQuery.length; i += CONFIG.BATCH_SIZE) {
-                const batch = codesToQuery.slice(i, i + CONFIG.BATCH_SIZE);
-                const results = await batchQueryStatus(batch);
-
-                // 处理结果
-                for (const item of results) {
-                    const code = item.code.toUpperCase();
-
-                    // 缓存结果
-                    setCache(code, item);
-
-                    // 渲染UI
-                    if (forEachMovieItem(movieItems, code, (element) => renderItemBadges(element, item))) {
-                        // 仅在成功渲染后标记处理，避免DOM变更后遗漏
-                        processedCodes.add(code);
+        const scheduleRetryFlush = (delay) => {
+            if (retryTimer) cancel(retryTimer);
+            retryTimer = schedule(() => {
+                retryTimer = null;
+                const codes = [...retryQueued];
+                retryQueued.clear();
+                const currentItems = fetchMovieItems();
+                for (const code of codes) {
+                    if (currentItems.has(code) && !inFlightCodes.has(code) && !pendingCodes.includes(code)) {
+                        pendingCodes.push(code);
                     }
                 }
-            }
-        }
+                if (pendingCodes.length > 0) {
+                    return flush();
+                }
+            }, delay);
+        };
 
-    }, CONFIG.DEBOUNCE_DELAY);
+        const queueFailedBatch = (codes) => {
+            let maxAttempt = 0;
+            for (const code of codes) {
+                const attempts = (retryCounts.get(code) || 0) + 1;
+                if (attempts <= maxRetries) {
+                    retryCounts.set(code, attempts);
+                    retryQueued.add(code);
+                    maxAttempt = Math.max(maxAttempt, attempts);
+                }
+            }
+            if (retryQueued.size > 0 && maxAttempt > 0) {
+                const delay = retryDelay(maxAttempt);
+                logger?.warn(`列表状态查询失败，将在 ${delay / 1000} 秒后重试 ${retryQueued.size} 条记录`);
+                scheduleRetryFlush(delay);
+            }
+        };
+
+        const scheduleFlush = () => {
+            if (debounceTimer) cancel(debounceTimer);
+            debounceTimer = schedule(flush, debounceDelay);
+        };
+
+        const flush = async () => {
+            if (debounceTimer) {
+                cancel(debounceTimer);
+                debounceTimer = null;
+            }
+            if (pendingCodes.length === 0) return;
+
+            const currentBatch = pendingCodes.splice(0, pendingCodes.length)
+                .filter((code) => !inFlightCodes.has(code));
+            if (currentBatch.length === 0) return;
+
+            const codesToQuery = [];
+            const cachedResults = new Map();
+
+            for (const code of currentBatch) {
+                const cached = readCache(code);
+                if (cached) {
+                    cachedResults.set(code, cached);
+                } else {
+                    codesToQuery.push(code);
+                }
+            }
+
+            if (cachedResults.size > 0) {
+                const movieItems = fetchMovieItems();
+                for (const [code, status] of cachedResults) {
+                    renderStatus(movieItems, code, status, { persistCache: false });
+                    retryCounts.delete(code);
+                    retryQueued.delete(code);
+                }
+            }
+
+            if (codesToQuery.length === 0) return;
+
+            codesToQuery.forEach((code) => inFlightCodes.add(code));
+            try {
+                for (let i = 0; i < codesToQuery.length; i += batchSize) {
+                    const batch = codesToQuery.slice(i, i + batchSize);
+                    try {
+                        const results = await query(batch);
+                        // 每次异步查询返回后重新获取当前文档中的活节点，避免渲染到被瀑布流替换的旧 DOM
+                        const latestMovieItems = fetchMovieItems();
+                        const returned = new Set();
+
+                        for (const item of Array.isArray(results) ? results : []) {
+                            const code = normalizeCode(item && item.code);
+                            if (!code) continue;
+                            returned.add(code);
+                            renderStatus(latestMovieItems, code, { ...item, code }, { persistCache: true });
+                            retryCounts.delete(code);
+                            retryQueued.delete(code);
+                        }
+
+                        const missing = batch.filter((code) => !returned.has(code));
+                        if (missing.length > 0) {
+                            queueFailedBatch(missing);
+                        }
+                    } catch (error) {
+                        queueFailedBatch(batch);
+                    } finally {
+                        batch.forEach((code) => inFlightCodes.delete(code));
+                    }
+                }
+            } finally {
+                codesToQuery.forEach((code) => inFlightCodes.delete(code));
+            }
+
+            if (pendingCodes.length > 0) {
+                scheduleFlush();
+            }
+        };
+
+        const scan = () => {
+            const movieItems = fetchMovieItems();
+            collectPendingMovieCodes(movieItems, processedCodes, pendingCodes, inFlightCodes);
+            if (pendingCodes.length > 0) {
+                scheduleFlush();
+            }
+        };
+
+        const markProcessed = (code) => {
+            const normalized = normalizeCode(code);
+            if (!normalized) return;
+            processedCodes.add(normalized);
+            retryCounts.delete(normalized);
+            retryQueued.delete(normalized);
+        };
+
+        return {
+            scan,
+            flush,
+            markProcessed,
+            processedCodes,
+            pendingCodes
+        };
+    }
+
+    // 当前页已确认的已看时间戳（秒），防止在途的旧 batch-status 响应把刚标记的已看覆写回未看
+    const locallyViewedTimes = new Map();
+    // 记录本页已渲染的卡片状态，供跨标签仅同步 viewed 时保留 exists / score 字段
+    const renderedStatuses = new Map();
+    let listReadRefresh = null;
+
+    function renderTrackedMovieItem(element, status) {
+        if (status && status.code) {
+            renderedStatuses.set(status.code, status);
+        }
+        renderItemBadges(element, status);
+    }
+
+    const listStatusProcessor = createListStatusProcessor({
+        getMovieItems,
+        getCache,
+        setCache,
+        query: (codes) => batchQueryStatus(codes, { throwOnError: true }),
+        render: renderTrackedMovieItem,
+        getLocalViewedTime: (code) => locallyViewedTimes.get(code),
+        logger: strategyLog
+    });
 
     /**
      * 扫描页面并处理新项目
      */
     function scanAndProcess() {
         markVrMovieItems();
-        const movieItems = getMovieItems();
-        collectPendingMovieCodes(movieItems, processedCodes, pendingCodes);
-
-        if (pendingCodes.length > 0) {
-            processPendingQueue();
-        }
+        listStatusProcessor.scan();
     }
 
     function applyFreshListStatus(item) {
-        setCache(item.code, item);
-        if (forEachMovieItem(getMovieItems(), item.code, (element) => renderItemBadges(element, item))) {
-            processedCodes.add(item.code);
+        const merged = mergeStatusWithLocalViewed(item, locallyViewedTimes.get(item.code));
+        if (merged.viewed) {
+            const viewTime = Number.isFinite(merged.view_time)
+                ? merged.view_time
+                : Math.floor(Date.now() / 1000);
+            locallyViewedTimes.set(merged.code, viewTime);
         }
+        setCache(merged.code, merged);
+        if (forEachMovieItem(getMovieItems(), merged.code, (element) => renderTrackedMovieItem(element, merged))) {
+            listStatusProcessor.markProcessed(merged.code);
+        }
+    }
+
+    function applyLocalViewed(code, viewTimeSec) {
+        const normalized = normalizeCode(code);
+        if (!normalized) return;
+
+        const nowMs = Number.isFinite(viewTimeSec) ? viewTimeSec * 1000 : Date.now();
+        const effectiveViewTime = Math.floor(nowMs / 1000);
+        const existingLocal = locallyViewedTimes.get(normalized);
+        locallyViewedTimes.set(
+            normalized,
+            Number.isFinite(existingLocal) ? Math.max(existingLocal, effectiveViewTime) : effectiveViewTime
+        );
+
+        const cached = getCache(normalized);
+        const base = cached || renderedStatuses.get(normalized) || null;
+        const merged = buildViewedStatus(normalized, base, nowMs);
+
+        if (base) {
+            setCache(normalized, merged);
+        } else {
+            clearCache(normalized);
+        }
+
+        listReadRefresh?.markConfirmed(normalized);
+
+        if (!isDetailPage()) {
+            if (forEachMovieItem(getMovieItems(), normalized, (element) => renderTrackedMovieItem(element, merged))) {
+                listStatusProcessor.markProcessed(normalized);
+            }
+        }
+    }
+
+    function notifyCodeViewed(code) {
+        const normalized = normalizeCode(code);
+        if (!normalized) return;
+
+        const viewTimeSec = Math.floor(Date.now() / 1000);
+        applyLocalViewed(normalized, viewTimeSec);
+        viewedSyncChannel.publish(normalized, viewTimeSec);
     }
 
     function setupListReadRefresh() {
         const coordinator = createReadRefreshCoordinator({
-            query: batchQueryStatus,
+            query: (codes) => batchQueryStatus(codes, { throwOnError: true }),
             apply: applyFreshListStatus,
             logger: strategyLog
         });
 
-        document.addEventListener('click', (event) => {
-            const link = event.target.closest?.('a[href]');
+        const collectFromEvent = (event) => {
+            const link = event.target?.closest?.('a[href]');
             const item = link?.closest?.('.item, .movie-box, .photo-frame');
             if (item) coordinator.collect(extractCode(item));
+        };
+
+        document.addEventListener('click', (event) => {
+            if (event.button !== undefined && event.button !== 0) return;
+            collectFromEvent(event);
+        }, true);
+
+        document.addEventListener('auxclick', (event) => {
+            if (event.button !== 1) return;
+            collectFromEvent(event);
         }, true);
 
         return coordinator;
@@ -1090,14 +1522,14 @@
             renderDetailInfo(cached);
         }
 
-        // 先查询之前的状态（在上报之前查询，这样显示的是历史记录）
-        const results = await batchQueryStatus([code]);
+        // 先查询之前的状态（使用短超时，避免弱网查询长期阻塞本次上报）
+        const results = await batchQueryStatus([code], { timeout: CONFIG.DETAIL_QUERY_TIMEOUT });
         if (results.length > 0) {
             setCache(code, results[0]);
             renderDetailInfo(results[0]);
         }
 
-        // 最后上报本次查看记录（不影响当前显示的状态）
+        // 上报本次查看记录（成功后通过 trackOutbox.onSuccess 同步缓存并广播给所有列表页）
         trackView(code);
     }
 
@@ -1145,6 +1577,12 @@
     function init() {
         strategyLog.log('初始化中...');
 
+        // 跨标签页监听已看同步事件：任一详情页或补报箱上报成功后，列表页零延迟标记
+        viewedSyncChannel.subscribe((event) => {
+            strategyLog.log(`收到跨标签页已看同步: ${event.code}`);
+            applyLocalViewed(event.code, event.view_time);
+        });
+
         // 不阻塞页面初始化，后台恢复历史失败记录。
         trackOutbox.retryDue();
 
@@ -1156,10 +1594,17 @@
             handleDetailPage();
         } else {
             // 列表页处理
+            globalThis.__JAVBUS_TRACKER_RESCAN__ = () => scanAndProcess();
             scanAndProcess();
             setupObserver();
             setupScrollListener();
-            setupListReadRefresh();
+            listReadRefresh = setupListReadRefresh();
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                trackOutbox.retryDue();
+                listReadRefresh?.refreshOnVisible();
+            });
         }
 
         strategyLog.log('初始化完成');
@@ -1173,11 +1618,17 @@
             createStrategyLogger,
             createTrackOutbox,
             createReadRefreshCoordinator,
+            createViewedSyncChannel,
+            createListStatusProcessor,
+            buildViewedStatus,
+            mergeStatusWithLocalViewed,
             errorMessage,
             batchItems,
+            throttle,
             extractCode,
             addMovieItem,
             forEachMovieItem,
+            isMovieItemRendered,
             collectPendingMovieCodes,
             mutationsContainMovieItems,
             getMovieItems,
@@ -2673,7 +3124,7 @@
                     w = new thirdparty.waterfall({
                         next: 'a#next',
                         item: 'div#waterfall div.item',
-                        cont: '.masonry',
+                        cont: $('.masonry').length ? '.masonry' : '#waterfall',
                         pagi: '.pagination-lg',
                     });
                 }
@@ -2898,6 +3349,7 @@
                         cb($(this.selector.cont), elems);
                         this._count += 1;
                         this._4func(elems);
+                        globalThis.__JAVBUS_TRACKER_RESCAN__?.();
                     });
                 }
                 return nextpage.done;

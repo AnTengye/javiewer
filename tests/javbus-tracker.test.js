@@ -466,3 +466,269 @@ test('preview load queue bounds concurrency, deduplicates keys, and advances as 
     finishers[3]();
     assert.deepEqual({ ...queue.stats() }, { active: 0, pending: 0, tracked: 5 });
 });
+
+test('outbox invokes onSuccess for both initial track and historical retry', async () => {
+    const { createTrackOutbox } = loadTracker();
+    const storage = createStorage({
+        'jt_pending_track_OLD-001': {
+            code: 'OLD-001',
+            createdAt: 1,
+            updatedAt: 1,
+            attempts: 1,
+            nextRetryAt: 0,
+            lastError: 'offline'
+        }
+    });
+    const succeeded = [];
+    const outbox = createTrackOutbox({
+        storage,
+        now: () => 5000,
+        request: async () => {},
+        onSuccess: (code, meta) => succeeded.push({ code, historical: meta.historical }),
+        schedule: () => {},
+        cancel: () => {},
+        logger: { log() {}, warn() {}, error() {} }
+    });
+
+    await outbox.retryDue();
+    await outbox.enqueueAndSend('new-002');
+    assert.deepEqual(succeeded, [
+        { code: 'OLD-001', historical: true },
+        { code: 'NEW-002', historical: false }
+    ]);
+});
+
+test('viewed sync channel broadcasts cross-tab updates and ignores own echo', () => {
+    const { createViewedSyncChannel } = loadTracker();
+    const storage = createStorage();
+    const listeners = new Map();
+    const addValueChangeListener = (key, cb) => {
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(cb);
+    };
+    const emitStorage = (key, value, remote = true) => {
+        const prev = storage.get(key, null);
+        storage.set(key, value);
+        for (const cb of listeners.get(key) || []) {
+            cb(key, prev, value, remote);
+        }
+    };
+    const notifyingStorage = {
+        ...storage,
+        set: (key, value) => emitStorage(key, value, false)
+    };
+
+    const tabA = createViewedSyncChannel({
+        storage: notifyingStorage,
+        addValueChangeListener,
+        now: () => 1700000000000
+    });
+    const tabB = createViewedSyncChannel({
+        storage: notifyingStorage,
+        addValueChangeListener,
+        now: () => 1700000000000
+    });
+
+    const receivedA = [];
+    const receivedB = [];
+    tabA.subscribe((event) => receivedA.push(event.code));
+    tabB.subscribe((event) => receivedB.push({ code: event.code, view_time: event.view_time }));
+
+    tabA.publish('abc-123');
+    assert.deepEqual(receivedA, []);
+    assert.deepEqual(receivedB, [{ code: 'ABC-123', view_time: 1700000000 }]);
+});
+
+test('throttle preserves trailing invocation for DOM mutations within cooldown', () => {
+    const { throttle } = loadTracker();
+    const scheduler = createScheduler();
+    const calls = [];
+    const throttled = throttle((label) => calls.push(label), 1000, scheduler.schedule);
+
+    throttled('first');
+    throttled('dropped-middle');
+    throttled('latest-trailing');
+    assert.deepEqual(calls, ['first']);
+    assert.equal(scheduler.active().length, 1);
+
+    scheduler.active()[0].fn();
+    assert.deepEqual(calls, ['first', 'latest-trailing']);
+});
+
+test('read refresh keeps unconfirmed viewed:false items for retry, supports markConfirmed and maxWait', async () => {
+    const { createReadRefreshCoordinator } = loadTracker();
+    const scheduler = createScheduler();
+    let currentTime = 0;
+    const applied = [];
+    let attempt = 0;
+    const coordinator = createReadRefreshCoordinator({
+        query: async (codes) => {
+            attempt += 1;
+            return codes.map((code) => ({
+                code,
+                viewed: attempt >= 2
+            }));
+        },
+        apply: (item) => applied.push(item.code),
+        now: () => currentTime,
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+        maxWait: 12000,
+        maxUnconfirmedRetries: 3,
+        logger: { log() {}, warn() {} }
+    });
+
+    coordinator.collect('ABC-123');
+    assert.equal(scheduler.active()[0].delay, 5000);
+
+    // Continuous clicks hit maxWait cap instead of postponing forever
+    currentTime = 4000;
+    coordinator.collect('DEF-456');
+    assert.equal(scheduler.active()[0].delay, 5000);
+    currentTime = 10000;
+    coordinator.collect('GHI-789');
+    assert.equal(scheduler.active()[0].delay, 2000);
+
+    // First flush returns viewed:false -> must not apply or drop codes
+    await scheduler.runLatest();
+    assert.deepEqual(applied, []);
+    assert.deepEqual(Array.from(coordinator.pending()), ['ABC-123', 'DEF-456', 'GHI-789']);
+    assert.equal(scheduler.active().length, 1);
+
+    // Cross-tab sync confirms ABC-123 before retry
+    coordinator.markConfirmed('abc-123');
+    assert.deepEqual(Array.from(coordinator.pending()), ['DEF-456', 'GHI-789']);
+
+    // Second flush confirms remaining codes
+    await scheduler.runLatest();
+    assert.deepEqual(applied, ['DEF-456', 'GHI-789']);
+    assert.deepEqual(Array.from(coordinator.pending()), []);
+});
+
+test('read refresh re-checks unconfirmed items when page becomes visible again', async () => {
+    const { createReadRefreshCoordinator } = loadTracker();
+    const scheduler = createScheduler();
+    let calls = 0;
+    const applied = [];
+    const coordinator = createReadRefreshCoordinator({
+        query: async (codes) => {
+            calls += 1;
+            return codes.map((code) => ({ code, viewed: calls >= 2 }));
+        },
+        apply: (item) => applied.push(item.code),
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+        maxUnconfirmedRetries: 0,
+        logger: { log() {}, warn() {} }
+    });
+
+    coordinator.collect('ABC-123');
+    await scheduler.runLatest();
+    assert.deepEqual(applied, []);
+    assert.deepEqual(Array.from(coordinator.pending()), []);
+    assert.deepEqual(Array.from(coordinator.unconfirmed()), ['ABC-123']);
+
+    await coordinator.refreshOnVisible();
+    assert.deepEqual(applied, ['ABC-123']);
+    assert.deepEqual(Array.from(coordinator.unconfirmed()), []);
+});
+
+test('list status processor re-fetches live DOM after await, protects local viewed, and skips re-scanning rendered empty cards', async () => {
+    const { createListStatusProcessor, addMovieItem } = loadTracker();
+    const scheduler = createScheduler();
+    const cache = new Map();
+    const renderedEvents = [];
+    const localViewed = new Map();
+
+    const makeCard = (name, connected = true) => ({
+        name,
+        isConnected: connected,
+        dataset: {},
+        querySelector: () => null
+    });
+
+    let currentCard = makeCard('old-card-before-waterfall', true);
+    let resolveQuery;
+    const processor = createListStatusProcessor({
+        getMovieItems: () => {
+            const map = new Map();
+            addMovieItem(map, 'ABC-123', currentCard);
+            return map;
+        },
+        getCache: (code) => cache.get(code) || null,
+        setCache: (code, data) => cache.set(code, data),
+        query: () => new Promise((resolve) => { resolveQuery = resolve; }),
+        render: (element, status) => {
+            element.dataset.jtRendered = '1';
+            renderedEvents.push({ name: element.name, viewed: Boolean(status.viewed), exists: Boolean(status.exists) });
+        },
+        getLocalViewedTime: (code) => localViewed.get(code),
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+        logger: { log() {}, warn() {} }
+    });
+
+    processor.scan();
+    const running = scheduler.runLatest();
+
+    // Simulate waterfall replacing the DOM while batch-status is in-flight,
+    // AND a cross-tab viewed event arriving before stale response returns.
+    currentCard.isConnected = false;
+    currentCard = makeCard('new-card-after-waterfall', true);
+    localViewed.set('ABC-123', 1700000123);
+
+    resolveQuery([{ code: 'ABC-123', viewed: false, exists: true }]);
+    await running;
+
+    assert.deepEqual(renderedEvents, [
+        { name: 'new-card-after-waterfall', viewed: true, exists: true }
+    ]);
+    assert.equal(cache.get('ABC-123').viewed, true);
+    assert.equal(cache.get('ABC-123').exists, true);
+
+    // Re-scanning rendered cards (even without .jt-badge-container) must not re-queue them
+    processor.scan();
+    assert.deepEqual(Array.from(processor.pendingCodes), []);
+});
+
+test('list status processor retries failed batch queries with backoff', async () => {
+    const { createListStatusProcessor, addMovieItem } = loadTracker();
+    const scheduler = createScheduler();
+    const cache = new Map();
+    const rendered = [];
+    let attempts = 0;
+
+    const card = { name: 'card-1', isConnected: true, dataset: {}, querySelector: () => null };
+    const processor = createListStatusProcessor({
+        getMovieItems: () => {
+            const map = new Map();
+            addMovieItem(map, 'XYZ-999', card);
+            return map;
+        },
+        getCache: (code) => cache.get(code) || null,
+        setCache: (code, data) => cache.set(code, data),
+        query: async () => {
+            attempts += 1;
+            if (attempts === 1) throw new Error('Request timeout');
+            return [{ code: 'XYZ-999', viewed: true }];
+        },
+        render: (element, status) => {
+            element.dataset.jtRendered = '1';
+            rendered.push({ name: element.name, viewed: status.viewed });
+        },
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+        logger: { log() {}, warn() {} }
+    });
+
+    processor.scan();
+    await scheduler.runLatest();
+    assert.equal(attempts, 1);
+    assert.deepEqual(rendered, []);
+    assert.equal(scheduler.active().length, 1);
+    assert.equal(scheduler.active()[0].delay, 5000);
+
+    await scheduler.runLatest();
+    assert.equal(attempts, 2);
+    assert.deepEqual(rendered, [{ name: 'card-1', viewed: true }]);
+});
